@@ -19,7 +19,7 @@ jobs:
 
       - name: Extract Source ZIP
         run: |
-          unzip -q RpgWeaponsAnim-fabric-source-fixed-v2.zip -d source
+          unzip -q RpgWeaponsAnim-fabric-source-fixed-v3.zip -d source
           test -f source/RpgWeaponsAnim/build.gradle
           test -f source/RpgWeaponsAnim/settings.gradle
 
