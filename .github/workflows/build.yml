@@ -1,5 +1,5 @@
 
-name: Build KitsuneBoss
+name: Build KitsuneBoss V2
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
 
       - name: Extract Source ZIP
         run: |
-          unzip -q KitsuneBoss-source-workflow-fixed.zip -d source
+          unzip -q "KitsuneBoss-source-v2 (1).zip" -d source
 
       - name: Setup Java 21
         uses: actions/setup-java@v5
@@ -40,12 +40,12 @@ jobs:
           test -n "$JAR"
           jar tf "$JAR" | grep -qx "plugin.yml"
 
-          echo "KitsuneBoss berhasil dibangun dan diverifikasi!"
+          echo "KitsuneBoss V2 berhasil dibangun dan diverifikasi!"
 
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: KitsuneBoss
+          name: KitsuneBoss-V2
           path: source/KitsuneBoss/target/*.jar
           if-no-files-found: error
           
