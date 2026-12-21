@@ -2,17 +2,16 @@
 name: Build KitsuneBoss
 
 on:
+  workflow_dispatch:
+
   push:
     branches:
       - main
       - master
-
-  pull_request:
-    branches:
-      - main
-      - master
-
-  workflow_dispatch:
+    paths:
+      - '**/*.zip'
+      - '*.zip'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
@@ -23,170 +22,295 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout repository
-      - name: Checkout Repository
+      # ==========================================
+      # 1. CHECKOUT
+      # ==========================================
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Setup Java 21
-      - name: Setup Java 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      # 3. Display repository files
-      - name: Inspect Repository
+      # ==========================================
+      # 2. DETECT SOURCE ZIP AND VERSION
+      # ==========================================
+      - name: Detect KitsuneBoss ZIP
+        id: detect
         shell: bash
         run: |
-          echo "Repository contents:"
-          ls -lah
-          echo ""
-          echo "ZIP archives:"
-          find . -type f -iname '*.zip'
+          set -euo pipefail
 
-      # 4. Find and extract KitsuneBoss source
-      - name: Extract KitsuneBoss Source
-        id: extract
+          python3 - <<'PY'
+          import os
+          import re
+          import zipfile
+          from pathlib import Path
+
+          candidates = []
+
+          for path in Path(".").rglob("*"):
+              if not path.is_file():
+                  continue
+
+              if path.suffix.lower() != ".zip":
+                  continue
+
+              if ".git" in path.parts or "output" in path.parts:
+                  continue
+
+              if not path.stem.lower().startswith("kitsuneboss-source"):
+                  continue
+
+              try:
+                  with zipfile.ZipFile(path) as archive:
+                      names = archive.namelist()
+
+                      if not any(
+                          name.endswith("pom.xml")
+                          for name in names
+                      ):
+                          continue
+
+                      match = re.search(
+                          r'v?(\d+(?:[._-]\d+)*)',
+                          path.stem,
+                          re.IGNORECASE
+                      )
+
+                      if match:
+                          raw_version = match.group(1)
+                          version = (
+                              raw_version
+                              .replace("_", ".")
+                              .replace("-", ".")
+                          )
+
+                          version_key = tuple(
+                              int(x)
+                              for x in re.findall(r'\d+', raw_version)
+                          )
+                      else:
+                          version = "unversioned"
+                          version_key = (-1,)
+
+                      candidates.append(
+                          (version_key, path, version)
+                      )
+
+              except (zipfile.BadZipFile, OSError):
+                  continue
+
+          if not candidates:
+              raise SystemExit(
+                  "ERROR: KitsuneBoss source ZIP tidak ditemukan!"
+              )
+
+          candidates.sort(
+              key=lambda item: item[0],
+              reverse=True
+          )
+
+          _, selected, version = candidates[0]
+
+          print("================================")
+          print("Selected ZIP:", selected)
+          print("Detected version:", version)
+          print("================================")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"zip_path={selected}\n")
+              f.write(f"version={version}\n")
+          PY
+
+      # ==========================================
+      # 3. EXTRACT SOURCE
+      # ==========================================
+      - name: Extract source ZIP
+        env:
+          ZIP_PATH: ${{ steps.detect.outputs.zip_path }}
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
+          rm -rf source
           mkdir -p source
 
-          ZIP_FILE=$(find "$GITHUB_WORKSPACE" \
-            -type f \
-            -iname 'KitsuneBoss-source-*.zip' \
-            -not -path '*/.git/*' \
-            -print -quit)
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
 
-          if [ -n "$ZIP_FILE" ]; then
-            echo "Found source archive: $ZIP_FILE"
+          archive_path = Path(os.environ["ZIP_PATH"])
+          destination = Path("source").resolve()
 
-            unzip -oq "$ZIP_FILE" -d source
+          with zipfile.ZipFile(archive_path) as archive:
 
-            echo "Source extracted successfully."
+              for member in archive.infolist():
+                  target = (
+                      destination / member.filename
+                  ).resolve()
 
-          else
-            echo "KitsuneBoss ZIP not found."
+                  if not target.is_relative_to(destination):
+                      raise SystemExit(
+                          f"Unsafe ZIP path: {member.filename}"
+                      )
 
-            # Check whether source is already extracted
-            POM=$(find "$GITHUB_WORKSPACE" \
-              -type f \
-              -name pom.xml \
-              -not -path '*/.git/*' \
-              -not -path '*/target/*' \
-              -print -quit)
+              archive.extractall(destination)
 
-            if [ -z "$POM" ]; then
-              echo "ERROR: No ZIP archive or pom.xml found!"
-              exit 1
-            fi
+          print("KitsuneBoss source extracted successfully.")
+          PY
 
-            echo "Using existing Maven project: $POM"
-          fi
-
-      # 5. Locate Maven project
-      - name: Locate Maven Project
+      # ==========================================
+      # 4. LOCATE MAVEN PROJECT
+      # ==========================================
+      - name: Locate Maven project
         id: project
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          POM=$(find "$GITHUB_WORKSPACE/source" \
-            -type f \
-            -name pom.xml \
-            -not -path '*/target/*' \
-            -print -quit)
+          mapfile -t POMS < <(
+            find source -type f -name pom.xml
+          )
 
-          if [ -z "$POM" ]; then
-            POM=$(find "$GITHUB_WORKSPACE" \
-              -type f \
-              -name pom.xml \
-              -not -path '*/.git/*' \
-              -not -path '*/target/*' \
-              -print -quit)
-          fi
-
-          if [ -z "$POM" ]; then
-            echo "ERROR: pom.xml not found!"
+          if [ "${#POMS[@]}" -eq 0 ]; then
+            echo "::error::pom.xml tidak ditemukan!"
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$POM")
+          if [ "${#POMS[@]}" -gt 1 ]; then
+            echo "::error::Ditemukan beberapa pom.xml."
+            printf '%s\n' "${POMS[@]}"
+            exit 1
+          fi
 
-          echo "================================"
-          echo "Maven project found!"
-          echo "================================"
-          echo "POM: $POM"
-          echo "Directory: $PROJECT_DIR"
+          POM="${POMS[0]}"
+          PROJECT_DIR="$(dirname "$POM")"
 
-          echo "pom=$POM" >> "$GITHUB_OUTPUT"
+          echo "Maven project: $PROJECT_DIR"
+
+          echo "pom_path=$POM" >> "$GITHUB_OUTPUT"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-      # 6. Build with Maven
+      # ==========================================
+      # 5. SETUP JAVA 25
+      # ==========================================
+      - name: Setup Java 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: ${{ steps.project.outputs.pom_path }}
+
+      # ==========================================
+      # 6. MAVEN BUILD
+      # ==========================================
       - name: Build KitsuneBoss
+        working-directory: ${{ steps.project.outputs.project_dir }}
         shell: bash
         run: |
-          set -e
-
-          POM="${{ steps.project.outputs.pom }}"
+          set -euo pipefail
 
           echo "================================"
           echo "Building KitsuneBoss"
+          echo "Java Version:"
+          java -version
+          echo "Maven Version:"
+          mvn -version
           echo "================================"
 
-          for attempt in 1 2 3; do
-            echo "Build attempt: $attempt"
+          SUCCESS=0
 
-            if mvn -B -ntp clean package -f "$POM"; then
-              echo "Build successful!"
+          for ATTEMPT in 1 2 3; do
+
+            echo "Build attempt $ATTEMPT / 3"
+
+            if mvn -B -ntp package \
+              -Dmaven.wagon.http.retryHandler.count=5; then
+
+              SUCCESS=1
               break
             fi
 
-            if [ "$attempt" -eq 3 ]; then
-              echo "ERROR: Maven build failed after 3 attempts."
-              exit 1
+            if [ "$ATTEMPT" -lt 3 ]; then
+              WAIT=$((ATTEMPT * 20))
+              echo "Build gagal. Menunggu ${WAIT} detik..."
+              sleep "$WAIT"
             fi
 
-            WAIT=$((attempt * 30))
-            echo "Waiting ${WAIT} seconds before retry..."
-            sleep "$WAIT"
           done
 
-      # 7. Collect generated JAR
-      - name: Collect JAR Files
-        shell: bash
-        run: |
-          set -e
-
-          PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
-
-          mkdir -p build-output
-
-          find "$PROJECT_DIR/target" \
-            -maxdepth 1 \
-            -type f \
-            -name '*.jar' \
-            ! -name 'original-*' \
-            -exec cp {} build-output/ \;
-
-          if [ -z "$(ls -A build-output)" ]; then
-            echo "ERROR: No JAR files generated!"
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "::error::Maven build gagal setelah 3 percobaan."
             exit 1
           fi
+
+          echo "BUILD SUCCESS!"
+
+      # ==========================================
+      # 7. COLLECT AND RENAME JAR
+      # ==========================================
+      - name: Collect generated JAR
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p output
+
+          mapfile -t JARS < <(
+            find source -type f \
+              -path "*/target/*.jar" \
+              ! -name "*-sources.jar" \
+              ! -name "*-javadoc.jar" \
+              ! -name "original-*.jar"
+          )
+
+          if [ "${#JARS[@]}" -eq 0 ]; then
+            echo "::error::JAR hasil build tidak ditemukan!"
+            exit 1
+          fi
+
+          if [ "${#JARS[@]}" -gt 1 ]; then
+            echo "::error::Ditemukan beberapa JAR utama."
+            printf '%s\n' "${JARS[@]}"
+            exit 1
+          fi
+
+          OUTPUT_NAME="KitsuneBoss-v${VERSION}.jar"
+
+          cp "${JARS[0]}" "output/${OUTPUT_NAME}"
 
           echo "================================"
           echo "BUILD OUTPUT"
           echo "================================"
 
-          ls -lh build-output/
+          ls -lh output/
 
-      # 8. Upload compiled plugin
+      # ==========================================
+      # 8. UPLOAD ARTIFACT
+      # ==========================================
       - name: Upload KitsuneBoss JAR
         uses: actions/upload-artifact@v4
         with:
-          name: KitsuneBoss
-          path: build-output/*.jar
+          name: KitsuneBoss-v${{ steps.detect.outputs.version }}
+          path: output/*.jar
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
+
+      # ==========================================
+      # 9. BUILD SUMMARY
+      # ==========================================
+      - name: Build Summary
+        if: success()
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
+        run: |
+          {
+            echo "## KitsuneBoss Build Successful"
+            echo ""
+            echo "- Source Version: v${VERSION}"
+            echo "- Java Build: 25"
+            echo "- Minecraft: 1.21.11"
+            echo "- Output: KitsuneBoss-v${VERSION}.jar"
+          } >> "$GITHUB_STEP_SUMMARY"
           
